@@ -22,18 +22,26 @@ export async function POST(request: Request) {
     if (imageBase64 && !allowedMimeTypes.includes(body.mimeType)) return NextResponse.json({ error: 'Choose a JPG, PNG, or WebP image.' }, { status: 400 })
     if (!symptoms.trim() && !imageBase64) return NextResponse.json({ error: 'Select a crop and add a photo or describe its symptoms.' }, { status: 400 })
     if (imageBase64.length > 7_000_000) return NextResponse.json({ error: 'Image is too large. Choose an image under 5 MB.' }, { status: 413 })
-    const apiKey = process.env.GEMINI_API_KEY
-    if (!apiKey) return NextResponse.json({ error: 'Gemini API Key missing or invalid. Check Vercel Environment Variables.' }, { status: 503 })
+    const apiKeys = [process.env.GEMINI_API_KEY_1, process.env.GEMINI_API_KEY_2, process.env.GEMINI_API_KEY_3]
+      .filter((key): key is string => typeof key === 'string' && key.trim().length > 0)
+      .map((key) => key.trim())
+    if (apiKeys.length === 0) return NextResponse.json({ error: 'Gemini API keys are not configured. Check Vercel Environment Variables.' }, { status: 503 })
     const prompt = `You are an expert agronomist advising a farmer in Karnataka, India. Give a careful, evidence-aware crop health assessment for ${crop}. User-observed symptoms: ${symptoms || 'None provided; assess only visible signs.'}. Return only valid JSON matching this schema: {"diseaseName": string, "confidence": number (0-100; express uncertainty), "severity": "Low"|"Medium"|"High"|"Unknown", "explanation": string, "cause": string, "treatment": [{"product": string, "dosage": string, "timing": string}], "prevention": string[], "sprayTiming": string, "fertilizerAdvice": string}. Do not diagnose beyond what the evidence supports. If uncertain, say so and recommend local confirmation. Prefer integrated pest management and non-chemical measures. Only name registered products when confident; never invent a product or dosage. If a specific label dosage cannot be verified, say "follow the registered product label; confirm locally" rather than guessing. Include PPE, pollinator and pre-harvest safety where relevant. Never recommend unsafe mixing or off-label use.`
     const parts: Record<string, unknown>[] = [{ text: prompt }]
     if (imageBase64) parts.push({ inline_data: { mime_type: mimeType, data: imageBase64 } })
-    const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } }),
-      signal: AbortSignal.timeout(30_000),
-    })
+    let response: Response | null = null
+    for (const apiKey of apiKeys) {
+      response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } }),
+        signal: AbortSignal.timeout(30_000),
+      })
+      if (response.status !== 429) break
+    }
+    if (!response) return NextResponse.json({ error: 'The diagnosis service is temporarily unavailable. Please try again shortly.' }, { status: 502 })
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) return NextResponse.json({ error: 'Gemini API Key missing or invalid. Check Vercel Environment Variables.' }, { status: 503 })
+      if (response.status === 429) return NextResponse.json({ error: 'All configured Gemini API keys have reached their current quota. Please try again later.' }, { status: 503 })
       return NextResponse.json({ error: 'The diagnosis service is temporarily unavailable. Please try again shortly.' }, { status: 502 })
     }
     const payload = await response.json()
